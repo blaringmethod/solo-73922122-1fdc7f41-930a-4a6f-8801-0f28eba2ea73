@@ -7,10 +7,14 @@ GET  /orders/{order_id}      查看进度与当下可做动作清单
 POST /orders/{order_id}/wash      开洗某块布（必须在清单内；入槽后暂停）
 POST /orders/{order_id}/report    回报出槽结果（须匹配预填某组，新增染料累加进槽）
 POST /orders/{order_id}/change    换水（有残留、有额度且在清单内）
+POST /reclaim                一批回收换水次数（2～6 个不同未洗完单号）
 GET  /healthz                健康检查
 
 所有会改进度的请求先在事务内按"当前清单"校验，任一条件不满足则抛 4xx 并回滚，
 拒收的请求保留原进度。布入槽（awaiting_report）期间开洗/换水一律暂停。
+回收只把每单余额收缩到"保证洗完的最少次数"，多出的次数一次性腾出；
+与开洗/换水/回报并发时，各写接口各自在 BEGIN IMMEDIATE 事务中按入账前
+的实况与额度办理。
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from fastapi import FastAPI, HTTPException
 
 from . import db
 from .planner import Planner, add_groups, normalize_tank
-from .schemas import OrderIn, ReportIn, WashIn
+from .schemas import OrderIn, ReclaimIn, ReclaimOut, ReportIn, WashIn
 
 
 @asynccontextmanager
@@ -106,7 +110,7 @@ def _build_state(conn, order_id: str) -> Dict[str, Any]:
 def create_order(payload: OrderIn) -> Dict[str, Any]:
     tank = normalize_tank(payload.initial_tank)
     specs = payload.to_specs()
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         order_id = db.create_order(conn, tank, payload.water_changes, specs)
         return _build_state(conn, order_id)
 
@@ -123,7 +127,7 @@ def get_order(order_id: str) -> Dict[str, Any]:
 
 @app.post("/orders/{order_id}/wash")
 def wash(order_id: str, payload: WashIn) -> Dict[str, Any]:
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         row = db.get_order_row(conn, order_id)
         if row is None:
             raise HTTPException(404, "订单不存在")
@@ -174,7 +178,7 @@ def wash(order_id: str, payload: WashIn) -> Dict[str, Any]:
 
 @app.post("/orders/{order_id}/report")
 def report(order_id: str, payload: ReportIn) -> Dict[str, Any]:
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         row = db.get_order_row(conn, order_id)
         if row is None:
             raise HTTPException(404, "订单不存在")
@@ -224,7 +228,7 @@ def report(order_id: str, payload: ReportIn) -> Dict[str, Any]:
 
 @app.post("/orders/{order_id}/change")
 def change_water(order_id: str) -> Dict[str, Any]:
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
         row = db.get_order_row(conn, order_id)
         if row is None:
             raise HTTPException(404, "订单不存在")
@@ -260,3 +264,102 @@ def change_water(order_id: str) -> Dict[str, Any]:
             "quota_left": row["quota_left"] - 1,
         })
         return _build_state(conn, order_id)
+
+
+# ---- 批量回收额度 -------------------------------------------------------------
+
+@app.post("/reclaim", response_model=ReclaimOut)
+def reclaim_water_changes(payload: ReclaimIn) -> ReclaimOut:
+    """一次回收 2～6 个不同未洗完单号多占的换水次数。
+
+    对每单：按入账前（本事务开始时）的实况与额度计算"保证洗完的最少次数"，
+    留用该次数、其余一次性回收；各单余额与 reclaimed 流水在同一事务内入账。
+    有布在槽待回报时，按该布每种预填结果各自的最少额度取最大值留用，
+    回报后再按实测结果由实时清单选工序。
+    只要有一单用原剩余额度都无法保证洗完，整批拒收并报出单号；
+    整批内含不存在或已洗完的单号同样报出该单号并整批照旧。
+    未选中的订单不被任何写操作触碰，其工序照常登记。
+    """
+    with db.transaction(immediate=True) as conn:
+        plans: List[Dict[str, Any]] = []
+        failures: List[str] = []
+
+        # 第一遍：只读核算；任何一单存在问题都先记下，全部核算完再整批拒收
+        problems: List[tuple[str, int, str]] = []
+        for oid in payload.order_ids:
+            row = db.get_order_row(conn, oid)
+            if row is None:
+                problems.append((oid, 404, f"订单 {oid} 不存在"))
+                continue
+            if row["status"] == "done":
+                problems.append((oid, 409, f"订单 {oid} 已洗完，不属于未洗完单号"))
+                continue
+
+            piece_rows = db.get_pieces(conn, oid)
+            planner = Planner({r["piece_id"]: db.row_to_spec(r) for r in piece_rows})
+            tank = db.row_to_tank(row)
+            remaining = frozenset(r["piece_id"] for r in piece_rows if not r["washed"])
+            pending = None
+            branch_need: List[int | None] = []
+            if row["status"] == "awaiting_report":
+                pending = db.row_to_spec(
+                    next(r for r in piece_rows if r["piece_id"] == row["pending_piece"]))
+                branch_need = planner.min_quota_for_pending(tank, pending, remaining)
+
+            keep = planner.quota_for_balance(
+                tank, row["quota_left"], remaining, pending=pending)
+            if keep is None:
+                failures.append(oid)
+                continue
+
+            plans.append({
+                "order_id": oid,
+                "quota_before": row["quota_left"],
+                "keep": keep,
+                "reclaim": row["quota_left"] - keep,
+                "by_outcome": branch_need,
+            })
+
+        if problems:
+            oid, status, msg = problems[0]
+            listed = "、".join(o for o, _, _ in problems)
+            raise HTTPException(
+                status,
+                f"{msg}；整批回收拒收（涉及：{listed}），所有单进度与额度未改动")
+        if failures:
+            raise HTTPException(
+                422,
+                "以下订单用原剩余额度也无法保证洗完，整批回收拒收，"
+                f"所有单进度与额度未改动：{'、'.join(failures)}")
+
+        # 第二遍：同一事务内逐单入账余额与流水
+        for plan in plans:
+            oid = plan["order_id"]
+            conn.execute(
+                "UPDATE orders SET quota_left = ?, updated_at = ? WHERE order_id = ?",
+                (plan["keep"], db._now(), oid),
+            )
+            db.log_event(conn, oid, "reclaim", {
+                "quota_before": plan["quota_before"],
+                "kept_water_changes": plan["keep"],
+                "reclaimed_water_changes": plan["reclaim"],
+                "min_water_changes_needed": plan["keep"],
+                "min_water_changes_by_outcome": plan["by_outcome"],
+            })
+
+        total = sum(p["reclaim"] for p in plans)
+        states = {p["order_id"]: _build_state(conn, p["order_id"]) for p in plans}
+        return ReclaimOut(
+            orders=[
+                {
+                    "order_id": p["order_id"],
+                    "kept_water_changes": p["keep"],
+                    "reclaimed_water_changes": p["reclaim"],
+                    "min_water_changes_needed": p["keep"],
+                    "min_water_changes_by_outcome": p["by_outcome"],
+                }
+                for p in plans
+            ],
+            total_reclaimed=total,
+            states=states,
+        )

@@ -98,3 +98,43 @@ class ReportIn(BaseModel):
 
 class ChangeIn(BaseModel):
     pass
+
+
+class ReclaimIn(BaseModel):
+    """一批回收：2～6 个不同的未洗完单号。
+
+    请求体形如 {"order_ids": ["...", "..."]}；每单只留"保证洗完的最少次数"，
+    其余次数一次性回收。
+    """
+
+    order_ids: List[str] = Field(
+        ..., min_length=2, max_length=6,
+        description="2～6 个不同的未洗完订单号")
+
+    @field_validator("order_ids")
+    @classmethod
+    def _strip_ids(cls, v: List[str]) -> List[str]:
+        ids = [s.strip() for s in v]
+        if any(not s for s in ids):
+            raise ValueError("订单号不能为空串")
+        if len(set(ids)) != len(ids):
+            raise ValueError("同一批里的订单号不能重复")
+        return ids
+
+
+class ReclaimedOrderOut(BaseModel):
+    order_id: str
+    kept_water_changes: int
+    reclaimed_water_changes: int
+    min_water_changes_needed: int
+    min_water_changes_by_outcome: List[Optional[int]] = Field(
+        default_factory=list,
+        description="有布在槽时，各预填出槽结果回报后所需的最少额度；"
+                    "留用次数取其最大值（无布在槽时为空）")
+
+
+class ReclaimOut(BaseModel):
+    orders: List[ReclaimedOrderOut]
+    total_reclaimed: int
+    # 回收后立即组装的各单完整状态，便于回单即核对余量/流水/可做清单
+    states: Dict[str, dict]

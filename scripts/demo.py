@@ -6,6 +6,8 @@
 2. 按 safe_actions 清单执行换水/开洗。
 3. 用同一份开单数据创建两单，分别回报同一块布的两种不同出槽结果，
    对应在 /docs 页面上手工试不同结果的玩法。
+4. 建两单各占 3 次额度，调 POST /reclaim 一次回收多占的次数；
+   再查单核对余量、流水与可做清单是否一致。
 """
 
 import json
@@ -93,6 +95,42 @@ def run(outcome):
     return state
 
 
+def reclaim_demo():
+    """两单各多占额度，批量回收到保证洗完的最少次数。"""
+    print("\n\n######## 批量回收换水次数 ########")
+    payload = {
+        "initial_tank": {},
+        "water_changes": 3,
+        "pieces": [{"piece_id": "p1", "compatible_dyes": [],
+                    "outcome_groups": [[]]}],
+    }
+    ids = []
+    for _ in range(2):
+        status, state = call("POST", "/orders", payload)
+        assert status == 201, state
+        ids.append(state["order_id"])
+    print("两个单号：", ids, "各自额度 3")
+
+    status, body = call("POST", "/reclaim", {"order_ids": ids})
+    print(f"\n== 回收 [{status}] ==")
+    print(json.dumps(body, ensure_ascii=False, indent=2))
+
+    for oid in ids:
+        status, state = call("GET", f"/orders/{oid}")
+        recl = [e for e in state["events"] if e["kind"] == "reclaim"]
+        print(f"\n== 查单 {oid} [{status}] ==")
+        print(json.dumps({
+            "water_changes_left": state["water_changes_left"],
+            "reclaim_event": recl[-1]["detail"] if recl else None,
+            "safe_actions": state["safe_actions"],
+            "blocked_reason": state["blocked_reason"],
+        }, ensure_ascii=False, indent=2))
+        assert recl and recl[-1]["detail"]["kept_water_changes"] == \
+            state["water_changes_left"]
+        assert any(a["type"] == "wash" for a in state["safe_actions"])
+    print("\n回收后余量、流水与可做清单一致。")
+
+
 def main():
     # 健康检查
     status, body = call("GET", "/healthz")
@@ -105,7 +143,10 @@ def main():
     state_b = run(["A"])    # 同一块布 p1 的另一种出槽结果
 
     assert state_a["status"] == "done" and state_b["status"] == "done"
-    print("\n两种出槽结果均在额度内洗完，演示完成。")
+    print("\n两种出槽结果均在额度内洗完。")
+
+    reclaim_demo()
+    print("\n演示完成。")
 
 
 if __name__ == "__main__":

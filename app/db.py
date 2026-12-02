@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id TEXT NOT NULL,
     at      TEXT NOT NULL,
-    kind    TEXT NOT NULL,                -- create | wash | report | change
+    kind    TEXT NOT NULL,                -- create | wash | report | change | reclaim
     detail  TEXT NOT NULL
 );
 """
@@ -79,9 +79,18 @@ def init_db() -> None:
 
 
 @contextmanager
-def transaction() -> Iterator[sqlite3.Connection]:
+def transaction(immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    """单连接事务；immediate=True 用于写接口。
+
+    写接口以 BEGIN IMMEDIATE 取得写锁，保证"撞上"的并发请求各自按自己
+    入账前的实况与额度办理：后进入的事务读到的是先提交事务后的完整状态，
+    不会基于过期快照重复使用同一份额度。读接口用默认的延迟事务，
+    在 WAL 下看到一致快照。
+    """
     conn = connect()
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:

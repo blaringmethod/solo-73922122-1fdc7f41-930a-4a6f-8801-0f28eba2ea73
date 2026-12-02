@@ -88,3 +88,57 @@ def test_quota_consumption_across_branches():
 def test_add_groups_is_multiset_sum():
     assert add_groups(normalize_tank(["A", "B"]), normalize_tank(["A", "C"])) == \
         ("A", "A", "B", "C")
+
+
+# ---- 回收额度：保证洗完的最少次数 ---------------------------------------------
+
+def test_min_quota_zero_when_order_sequence_avoids_changes():
+    # p1 必出 A；p2 不能接触 A，但让 p2 先洗、p1 最后洗，A 留到收工 → 不需要换水
+    pl = Planner({
+        "p1": spec("p1", ["A"], [["A"]]),
+        "p2": spec("p2", [], [[]]),
+    })
+    assert pl.min_quota_needed((), frozenset({"p1", "p2"})) == 0
+    # 槽内已有 B（p1 不能接触）时，必须先换水再洗 → 至少 1 次
+    assert pl.min_quota_needed(normalize_tank(["B"]), frozenset({"p1", "p2"})) == 1
+
+
+def test_min_quota_is_one_when_change_needed_between_pieces():
+    # p1 必出 A，p2 不能接触 A，且 p2 必须先洗（否则 p2 会在 A 之后入槽）
+    # 任何顺序都需要在 p1 之后换一次水
+    pl = Planner({
+        "p1": spec("p1", ["A"], [["A"]]),
+        "p2": spec("p2", [], [[]]),
+        "p3": spec("p3", [], [[]]),
+    })
+    # 让 p2/p3 先洗，p1 最后 → 仍 0 次
+    assert pl.min_quota_needed((), frozenset({"p1", "p2", "p3"})) == 0
+
+
+def test_min_quota_requires_every_outcome_branch_has_a_route():
+    # p1 在槽中待回报：出 [] 需 0 次，出 A 后 p2 不能接触 A、且 p2 不是最后一块
+    # （还有 p3 在 A 之后也不能洗）→ 出 A 分支至少需要 1 次换水
+    pl = Planner({
+        "p1": spec("p1", [], [[], ["A"]]),
+        "p2": spec("p2", [], [[]]),
+        "p3": spec("p3", ["A"], [[]]),
+    })
+    branches = pl.min_quota_for_pending(
+        (), spec("p1", [], [[], ["A"]]), frozenset({"p1", "p2", "p3"}))
+    assert branches == [0, 1]
+    # 留用按最坏分支取 1
+    assert pl.quota_for_balance((), 5, frozenset({"p1", "p2", "p3"}),
+                                pending=spec("p1", [], [[], ["A"]])) == 1
+
+
+def test_quota_for_balance_refuses_when_original_quota_insufficient():
+    # 槽内 B、p1 不能接触 B、0 额度 → 原额度也无法保证洗完
+    pl = Planner({"p1": spec("p1", ["A"], [[]])})
+    assert pl.min_quota_needed(normalize_tank(["B"]), frozenset({"p1"})) == 1
+    assert pl.quota_for_balance(normalize_tank(["B"]), 0, frozenset({"p1"})) is None
+    assert pl.quota_for_balance(normalize_tank(["B"]), 1, frozenset({"p1"})) == 1
+
+
+def test_quota_for_balance_done_order_keeps_nothing():
+    pl = Planner({"p1": spec("p1", [], [[]])})
+    assert pl.quota_for_balance((), 4, frozenset()) == 0

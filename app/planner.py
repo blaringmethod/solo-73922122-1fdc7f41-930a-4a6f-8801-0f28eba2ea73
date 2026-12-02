@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, FrozenSet, Iterable, Mapping, Tuple
+from typing import Dict, FrozenSet, Iterable, Mapping, Optional, Tuple
 
 # 染料多重集用排序后的元组表示，例如 ("A", "A", "B")
 Tank = Tuple[str, ...]
@@ -115,6 +115,59 @@ class Planner:
                 actions.append({"type": "change"})
 
         return tuple(actions)
+
+    # ---- 回收额度 ---------------------------------------------------------
+
+    def min_quota_needed(self, tank: Tank, remaining: FrozenSet[str]) -> Optional[int]:
+        """洗完剩余布所需的最少换水次数（从当前槽内残留出发）。
+
+        返回 0 表示一次换水都不需要；返回 None 表示结构上无论多少次
+        换水都洗不完（例如剩余布与槽内染料冲突且无法通过换水清除后
+        再洗——正常数据下不会出现）。由于"空槽可洗任意布、每洗一块后
+        至多换一次水"，n 块剩余布用 n 次换水必定足够，所以搜索到 n 即止。
+        """
+        n = len(remaining)
+        for k in range(n + 1):
+            if self.is_solvable(tank, k, remaining):
+                return k
+        return None
+
+    def min_quota_for_pending(self, tank: Tank, pending: PieceSpec,
+                              remaining: FrozenSet[str]) -> list[Optional[int]]:
+        """槽中已有布待回报时，为每一种预填出槽结果各算后路所需的最少额度。
+
+        该布尚未入账（回报前它的新增染料还没加进槽），因此按它的每一组
+        预填结果分别看"回报后至少还要几次换水才能洗完"；返回各分支的最少
+        额度列表（None 表示该分支无解），回报后再按实测结果选后续工序。
+        """
+        after = remaining - {pending.piece_id}
+        return [self.min_quota_needed(add_groups(tank, group), after)
+                for group in pending.groups]
+
+    def quota_for_balance(self, tank: Tank, current_quota: int,
+                          remaining: FrozenSet[str],
+                          pending: Optional[PieceSpec] = None) -> Optional[int]:
+        """把该单留用的换水次数收缩到"保证洗完的最少次数"。
+
+        正常态（无布在槽）：最少的 k 使 is_solvable(tank, k, remaining)；
+        已洗完的单一律留 0。
+        有布在槽待回报：按该布每一种预填结果的最少额度取最大值（最坏分支
+        决定留用），回报后再由实时清单按实测结果选工序。
+        返回 None 表示用原余额也无法保证洗完——调用方整批拒收并报出单号。
+        """
+        if not remaining:
+            return 0
+        if pending is None:
+            needed = self.min_quota_needed(tank, remaining)
+        else:
+            branch_need = self.min_quota_for_pending(tank, pending, remaining)
+            if any(n is None for n in branch_need):
+                return None
+            needed = max(n for n in branch_need if n is not None)
+        # 原余额本身少于最少需要时，不能靠回收补足：如实拒收
+        if needed is None or needed > current_quota:
+            return None
+        return needed
 
 
 __all__ = ["Planner", "PieceSpec", "Tank", "normalize_tank", "add_groups"]
